@@ -113,7 +113,7 @@ def create_groups (config, channel, pixels=None):
         chunks[2] * math.ceil(pixels.shape[1] / chunks[2]))
 
     #padding logic for the z-axis: Z-thickness must be a multiple of chunks[0]
-    padded_z_extent = chunks[0] * math.ceil((config['stop_plane'] - config['start_plane']) / chunks[0])
+    padded_z_extent = chunks[0] * math.ceil((config['stop_plane']) / chunks[0])
     
     #determine shape
     shape = (padded_z_extent, zplane_chunks[1], zplane_chunks[2])
@@ -333,8 +333,86 @@ def channel_layout(template, channel_number, config):
         raise ValueError(f'Shared tile configuration must contain {stitch_reference_channel} references')
     return layout
 
+def count_max_z(base_dir):
+    """scan the base directory and return the highest Z#### value among the filenames,
+    e.g. '...Table Z1222.ome.tif' -> 1222"""
+    pattern = re.compile(r'Z(\d{4})(?!\d)')
+    max_z = None
+    for path in Path(base_dir).iterdir():
+        if path.suffix.lower() != '.tif':
+            continue
+        match = pattern.search(path.name)
+        if match:
+            value = int(match.group(1))
+            if max_z is None or value > max_z:
+                max_z = value
+    if max_z is None:
+        raise ValueError('No Z#### source files found in base directory: ' + str(base_dir))
+    return max_z
 
-def _stitch_single_plane(plane, channel, template, layout_dir, config, initial_run=False):
+def process_zplane_zero(config, channel, template, layout_dir):
+    """Workaround for the Z0000 *.ome.tif files from the Miltenyi Ultramicroscope series,
+    which carry so much metadata that the pipeline chokes on them.
+
+    1. Copies the Z0000 source files to a system temp folder, renamed from
+       'name.ome.tif' to 'name.tif', which the pipeline processes fine.
+    2. Copies the tile config there too and temporarily repoints
+       config['tile_config'] at the copy.
+    3. Stitches the Z0000 plane, creates the zarrs from its dimensions, and
+       writes the plane's data into index 0 (via the normal per-plane path).
+    4. Restores config['tile_config'] and deletes the temp folder.
+
+    Returns max_z (the highest Z#### found), so the caller knows how many
+    remaining planes exist.
+    """
+    temp_dir = Path(tempfile.mkdtemp(prefix='z0000-workaround-'))
+    original_tile_config = config['tile_config']
+    try:
+        # copy the Z0000 source files, renaming 'name.ome.tif' -> 'name.tif'
+        copied = 0
+        for path in layout_dir.iterdir():
+            if path.suffix.lower() != '.tif' or not re.search(r'Z0000(?!\d)', path.name):
+                continue
+            new_name = path.name
+            if new_name.lower().endswith('.ome.tif'):
+                new_name = new_name[:-len('.ome.tif')] + '.tif'
+            shutil.copy2(path, temp_dir / new_name)
+            copied += 1
+        if copied == 0:
+            raise ValueError('No Z0000 source files found in base directory: ' + str(layout_dir))
+        log('%s: workaround - copied %d Z0000 file(s) to %s' % (channel['name'], copied, temp_dir))
+
+        # copy the tile config and temporarily repoint the config at it
+        shutil.copy2(original_tile_config, temp_dir / Path(original_tile_config).name)
+        config['tile_config'] = str(temp_dir / Path(original_tile_config).name)
+
+        # rewrite the tile config for the temp folder:
+        # - replace every absolute path prefix pointing at the base directory with the temp dir
+        # - drop '.ome' from the renamed source files
+        content = Path(original_tile_config).read_text(encoding='utf-8')
+        rewritten, n = re.subn(str(layout_dir), str(temp_dir) , content)
+        if n == 0:
+            raise ValueError('Tile config references no paths under %s; cannot rewrite for the temp folder'
+                             % layout_dir)
+        rewritten = rewritten.replace('.ome.tif', '.tif')
+        temp_config_path = temp_dir / Path(original_tile_config).name
+        temp_config_path.write_text(rewritten, encoding='utf-8')
+        
+        #read the new config path
+        tile_config = Path(config['tile_config'])
+        template = channel_layout(tile_config.read_text(), channel['channel_number'], config)
+
+        # write the Z0000 data into index 0 via the normal per-plane path;
+        # note this stitches Z0000 a second time
+        _stitch_single_plane(0, channel, template, config)
+
+        log('%s: Z0000 written to index 0 of %s' % (channel['name'], channel['zarr_output']))
+    finally:
+        # restore the original tile config location and clean up the temp folder
+        config['tile_config'] = original_tile_config
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+def _stitch_single_plane(plane, channel, template, config, initial_run=False):
     """Stitches single z-plane, creates/applies mask, and stores in zarr array. Parallelizable. """
     # Build the per‑plane registered layout file
     layout, count = re.subn(r'Z\d{4}(?!\d)', 'Z%04d' % plane, template)
@@ -365,7 +443,7 @@ def _stitch_single_plane(plane, channel, template, layout_dir, config, initial_r
         pixels = plane_pixels(image)          
                 
         #Determine the correct z‑index for this plane
-        z_index = plane - config['start_plane']
+        z_index = plane
         
         #in the very beginning, run a truncated version because the zarrs still need to be set up
         if initial_run:
@@ -436,18 +514,25 @@ def stitch_channel(config, channel):
     template = channel_layout(tile_config.read_text(), channel['channel_number'], config)
     layout_dir = tile_config.parent
 
-    #get start and stop planes 
-    planes = list(range(config['start_plane'], config['stop_plane']))
+    #get z-planes by counting the highest Z#### among the source filenames
+    #Z-plane 0 is stitched already, so start at 1
+    planes = list(range(1, count_max_z(layout_dir) + 1))
+    config['start_plane'] = planes[0]
+    config['stop_plane'] = planes[-1] + 1
 
     #do one test stitching to get x&y dimensions, then create zarr 
-    pixels = _stitch_single_plane(planes[0], channel, template, layout_dir, config, initial_run=True) 
+    pixels = _stitch_single_plane(planes[0], channel, template, config, initial_run=True) 
 
     #create zarrs 
     create_groups(config, channel, pixels)
-    
-    #stitch planes in parallel 
+
+    # workaround for Miltenyi's Z0000 ome.tifs containing metadata for the entire stack, 
+    #instead process them separately 
+    process_zplane_zero(config, channel, template, layout_dir)
+   
+    #stitch the rest of the planes in parallel 
     tasks = [
-        delayed(_stitch_single_plane)(p, channel, template, layout_dir, config)
+        delayed(_stitch_single_plane)(p, channel, template, config)
         for p in planes
     ]
     results = compute(*tasks)
